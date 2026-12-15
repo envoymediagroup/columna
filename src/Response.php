@@ -22,20 +22,32 @@ class Response {
     public function __construct(string $response_payload, bool $throw_on_status_error = true) {
         $this->throw_on_status_error = $throw_on_status_error;
         $lines = $this->parseResponsePayloadToLines($response_payload);
-        $this->setMetadata($this->parseMetadata(array_shift($lines)));
+        $lines->rewind();
+        $this->setMetadata($this->parseMetadata($lines->current()));
         $this->setResults($this->parseResults($lines));
     }
 
     /**
      * @param string $response_payload
      * @throws Exception
-     * @return array
+     * @return \Generator
      */
-    protected function parseResponsePayloadToLines(string $response_payload): array {
+    protected function parseResponsePayloadToLines(string $response_payload): \Generator {
         if (empty($response_payload)) {
             throw new Exception(__CLASS__.'::'.__FUNCTION__." response payload was empty.");
         }
-        return explode("\n",trim($response_payload));
+        // Match trim() at the payload boundaries without copying the full payload.
+        $offset = strspn($response_payload," \n\r\t\v\0");
+        $end = strlen($response_payload);
+        while ($end > $offset && strpos(" \n\r\t\v\0",$response_payload[$end - 1]) !== false) {
+            --$end;
+        }
+        do {
+            $newline = strpos($response_payload,"\n",$offset);
+            $line_end = $newline === false || $newline >= $end ? $end : $newline;
+            yield substr($response_payload,$offset,$line_end - $offset);
+            $offset = $line_end + 1;
+        } while ($offset <= $end);
     }
 
     /**
@@ -48,31 +60,35 @@ class Response {
     }
 
     /**
-     * @param array $lines
+     * @param \Generator $lines Positioned at the metadata line.
      * @throws Exception
      * @return array
      */
-    protected function parseResults(array $lines): array {
+    protected function parseResults(\Generator $lines): array {
         if ($this->metadata["status"] !== Reader::RESULT_STATUS_SUCCESS) {
             return [];
         }
 
-        $column_meta = $this->metadata["column_meta"];
+        $column_definitions = [];
+        $aggregate_columns = [];
+        foreach ($this->metadata["column_meta"] as $i => $column) {
+            $column_definitions[$i] = $column["definition"];
+            if ($this->metadata["aggregate_includes_meta"] === true &&
+                $column["definition"]["name"] === $this->metadata["metric"]) {
+                $aggregate_columns[$i] = true;
+            }
+        }
 
         $data = [];
-        foreach ($lines as $line) {
-            $line_data = CsvSafeHelper::strGetcsvSafe($line);
+        for ($lines->next(); $lines->valid(); $lines->next()) {
+            $line_data = CsvSafeHelper::strGetcsvSafe($lines->current());
 
             $item = [];
             foreach ($line_data as $i => $value) {
-                if (
-                    $column_meta[$i]["definition"]["name"] === $this->metadata["metric"] &&
-                    array_key_exists("aggregate_includes_meta",$this->metadata) &&
-                    $this->metadata["aggregate_includes_meta"] === true
-                ) {
+                if (isset($aggregate_columns[$i])) {
                     $item[$i] = json_decode($value,true,512,JSON_THROW_ON_ERROR);
                 } else {
-                    $item[$i] = DataTypeHelper::applyDataTypeSingle($value,$column_meta[$i]["definition"]);
+                    $item[$i] = DataTypeHelper::applyDataTypeSingle($value,$column_definitions[$i]);
                 }
             }
 
