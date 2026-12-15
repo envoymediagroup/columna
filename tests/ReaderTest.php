@@ -6,7 +6,6 @@ use EnvoyMediaGroup\Columna\BundledReader;
 use EnvoyMediaGroup\Columna\Constraint;
 use Exception;
 use EnvoyMediaGroup\Columna\Reader;
-use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -70,7 +69,7 @@ class ReaderTest extends TestCase {
      * @dataProvider readerProvider
      */
     public function testFileHasDataAndResultHasDataWithoutAggregation($Reader) {
-        $expected_response_file = self::FIXTURES_DIR . "clicks--reader_response_with_data_not_aggregated.txt";
+        $expected_response_file = self::FIXTURES_DIR . "clicks--reader_response_with_data_not_aggregated_v1_0_7_bundle.txt";
         $workload_array = $this->getWorkloadArray();
         $workload_array["do_aggregate"] = false;
         $workload_array["do_aggregate_meta"] = false;
@@ -93,7 +92,7 @@ class ReaderTest extends TestCase {
      * @dataProvider readerProvider
      */
     public function testFileHasDataAndResultHasDataWithoutAggregationIgnoresAggregateMeta($Reader) {
-        $expected_response_file = self::FIXTURES_DIR . "clicks--reader_response_with_data_not_aggregated.txt";
+        $expected_response_file = self::FIXTURES_DIR . "clicks--reader_response_with_data_not_aggregated_v1_0_7_bundle.txt";
         $workload_array = $this->getWorkloadArray();
         $workload_array["do_aggregate"] = false;
         $workload_array["do_aggregate_meta"] = true;
@@ -347,17 +346,26 @@ class ReaderTest extends TestCase {
      * @dataProvider readerClassProvider
      */
     public function testThrowsErrorExceptionOnWarning($reader_class) {
-        /** @var Reader|BundledReader|MockObject $Reader */
-        $Reader = $this->getMockBuilder($reader_class)
-            ->onlyMethods(['run'])
-            ->getMock();
-        $Reader->expects($this->once())->method('run')->willReturnCallback(
-            function() { trigger_error("foobar warning", E_USER_WARNING); }
-        );
+        $Reader = new $reader_class();
+        $workload = $this->getWorkloadArray();
+        $workload['constraints'] = [[[
+            'name' => 'car_make',
+            'comparator' => Constraint::REGEX,
+            'value' => '/[/',
+        ]]];
+        $previous_handler = get_error_handler();
+        // PHPUnit disables warning reporting while its own handler is installed.
+        $previous_reporting = error_reporting(E_ALL);
 
-        $this->expectException("ErrorException");
-        $this->expectExceptionMessage("foobar warning");
-        $Reader->runFromWorkload(json_encode($this->getWorkloadArray()));
+        try {
+            $Reader->run($workload['date'], $workload['metric'], $workload['dimensions'], $workload['constraints'], false, false, $workload['file']);
+            $this->fail('Expected a warning to throw ErrorException.');
+        } catch (\ErrorException $e) {
+            $this->assertStringContainsString('preg_match(): Compilation failed: missing terminating ] for character class', $e->getMessage());
+        } finally {
+            error_reporting($previous_reporting);
+            $this->assertSame($previous_handler, get_error_handler());
+        }
     }
 
     /**

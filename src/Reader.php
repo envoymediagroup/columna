@@ -9,7 +9,8 @@ use SplFileObject;
 
 class Reader {
 
-    public const LIB_MAJOR_VERSION = 1;
+    public const LIB_MAJOR_VERSION = 2;
+    public const FILE_FORMAT_VERSION = 1;
     public const FILE_EXTENSION    = 'scf';
 
     public const FILE_STATUS_HAS_DATA     = 'has data';
@@ -65,10 +66,11 @@ class Reader {
         try {
             $this->setErrorHandler();
             $this->runInner($date,$metric,$dimensions,$constraints,$do_aggregate,$do_aggregate_meta,$file_path);
-            restore_error_handler();
         } catch (Exception $e) {
             $this->handleError($date,$metric,$e->getMessage());
             throw $e;
+        } finally {
+            restore_error_handler();
         }
     }
 
@@ -108,12 +110,14 @@ class Reader {
         foreach ($this->results as $row) {
             CsvSafeHelper::fputcsvSafe($TmpFile, CsvSafeHelper::convertValuesToStrings($row));
         }
+        // Every write ends in a newline. Skip it before allocating the payload.
+        $length = $TmpFile->ftell() - 1;
         $TmpFile->rewind();
-        $output = '';
-        while ($TmpFile->valid()) {
-            $output .= $TmpFile->fgets();
+        $output = $TmpFile->fread($length);
+        // JSON starts with a non-trim byte; CSV may end in NUL or vertical tab.
+        if (strpos(" \t\n\r\0\x0B",$output[$length - 1]) !== false) {
+            $output = rtrim($output);
         }
-        $output = trim($output);
         unset($TmpFile);
         return $output;
     }
@@ -138,6 +142,8 @@ class Reader {
         string  $file_path
     ) {
         $this->hrtime_start = hrtime(true);
+        $this->results = [];
+        $this->metadata = [];
         $this->validateDate($date);
         //Other inputs are validated in the course of their use
         //The following vars will always be set after the try finally block because it has no catch.
@@ -180,10 +186,26 @@ class Reader {
             return;
         }
 
-        $metric_index = $required_columns[$metric];
-        $data_set = $this->removeNonSelectedColumns($data_set,$selected_columns);
-        $data_set = $this->prependMd5Hashes($data_set,$metric_index);
-        $metric_index++; //offset for prepended md5. $selected_columns_meta handled in generateSelectedColumnsMeta().
+        $selected_indexes = array_keys($selected_columns);
+        $original_metric_index = $required_columns[$metric];
+        $metric_index = array_search($original_metric_index,$selected_indexes,true) + 1;
+        $row_count = count($data_set);
+        // Filtering has finished and this array is uniquely owned. Replace each
+        // row with its packed projection instead of retaining parallel data sets.
+        for ($i = 0; $i < $row_count; $i++) {
+            $item = [''];
+            $key_array = [];
+            foreach ($selected_indexes as $column_index) {
+                $value = $data_set[$i][$column_index];
+                $item[] = $value;
+                if (!$do_aggregate || $column_index !== $original_metric_index) {
+                    $key_array[] = $value;
+                }
+            }
+            $item[0] = md5(join('~',$key_array));
+            $data_set[$i] = $item;
+            unset($item,$key_array,$value);
+        }
         $metadata = $this->generateMetadata($data_set,$date,$metric,$metric_index,$selected_columns,$column_meta,$do_aggregate,$do_aggregate_meta);
 
         if ($do_aggregate === true) {
@@ -194,7 +216,6 @@ class Reader {
             }
         }
 
-        $data_set = $this->reindexRowsFromZero($data_set);
         $metadata["result_row_count"] = count($data_set);
         $metadata["ms_elapsed"] = $this->getMsElapsed();
 
@@ -227,9 +248,9 @@ class Reader {
             }
         }
 
-        if ($file_meta["lib_version"] > self::LIB_MAJOR_VERSION) {
+        if ($file_meta["lib_version"] > self::FILE_FORMAT_VERSION) {
             throw new Exception(__CLASS__.'::'.__FUNCTION__." Writer major version " .
-                "'{$file_meta["lib_version"]}' that created this file is greater than Reader major version '" . self::LIB_MAJOR_VERSION . "'.");
+                "'{$file_meta["lib_version"]}' that created this file is greater than Reader major version '" . self::FILE_FORMAT_VERSION . "'.");
         }
 
         if ($file_meta["date"] !== $date) {
@@ -263,18 +284,6 @@ class Reader {
         )) {
             throw new Exception(__CLASS__.'::'.__FUNCTION__." invalid date '{$date}'. Use Y-m-d format, e.g. '2021-02-17'.");
         }
-    }
-
-    /**
-     * @param array $data_set
-     * @return array
-     */
-    protected function reindexRowsFromZero(array $data_set): array {
-        $temp = [];
-        foreach ($data_set as $row) {
-            $temp[] = array_values($row);
-        }
-        return $temp;
     }
 
     /**
@@ -390,6 +399,7 @@ class Reader {
             foreach ($column_values as $row_index => $value) {
                 $data_set[$row_index][$column_index] = $value;
             }
+            unset($column_values,$value);
         }
 
         return $data_set;
@@ -433,57 +443,11 @@ class Reader {
     protected function rowMatchesConstraintGroup(array $row, array $constraint_group): bool {
         //AND within groups, so only return true if they all match
         foreach ($constraint_group as $constraint) {
-            if (!call_user_func($constraint['callable'],$row[$constraint['column_index']])) {
+            if (!$constraint['callable']($row[$constraint['column_index']])) {
                 return false;
             }
         }
         return true;
-    }
-
-    /**
-     * @param array $data_set
-     * @param array $selected_columns
-     * @return array
-     */
-    protected function removeNonSelectedColumns(array $data_set, array $selected_columns): array {
-        //Because both lists were alphabetized to start with, this will leave the keys in alpha order
-        $temp = [];
-        foreach ($data_set as $row) {
-            $item = [];
-            foreach ($selected_columns as $column_index => $column) {
-                $item[$column_index] = $row[$column_index];
-            }
-            $temp[] = $item;
-        }
-        return $temp;
-    }
-
-    /**
-     * @param array $data_set
-     * @param int $metric_index
-     * @return array
-     */
-    protected function prependMd5Hashes(array $data_set, int $metric_index): array {
-        $temp = [];
-
-        foreach ($data_set as $row) {
-            $key_array = $row;
-            unset($key_array[$metric_index]);
-            $md5 = md5(join('~',$key_array));
-
-            $item = [
-                0 => $md5,
-            ];
-
-            //Do this rather than unshift because keys may not be sequential and unshift would reset them.
-            foreach ($row as $index => $value) {
-                $item[$index + 1] = $value;
-            }
-
-            $temp[] = $item;
-        }
-
-        return $temp;
     }
 
     /**

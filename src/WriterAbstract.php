@@ -158,7 +158,7 @@ abstract class WriterAbstract {
             "date" => $this->date,
             "metric" => $this->MetricDefinition->getName(),
             "status" => Reader::FILE_STATUS_NO_DATA,
-            "lib_version" => Reader::LIB_MAJOR_VERSION,
+            "lib_version" => Reader::FILE_FORMAT_VERSION,
         ];
     }
 
@@ -174,7 +174,7 @@ abstract class WriterAbstract {
             "date" => $this->date,
             "metric" => $this->MetricDefinition->getName(),
             "status" => Reader::FILE_STATUS_HAS_DATA,
-            "lib_version" => Reader::LIB_MAJOR_VERSION,
+            "lib_version" => Reader::FILE_FORMAT_VERSION,
             "min" => ($this->MetricDefinition->getDataType() === 'int' ? intval(min($metric_values)) : floatval(min($metric_values))),
             "max" => ($this->MetricDefinition->getDataType() === 'int' ? intval(max($metric_values)) : floatval(max($metric_values))),
             "sum" => ($this->MetricDefinition->getDataType() === 'int' ? intval(array_sum($metric_values)) : floatval(array_sum($metric_values))),

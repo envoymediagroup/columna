@@ -26,7 +26,6 @@ class ReflectionHelper {
         if ($ReflectionMethod->isStatic()) {
             throw new Exception(__CLASS__.'::'.__FUNCTION__." class '{$class}' method '{$method_name}' is a static method. Please use invokeProtectedStaticMethod() instead.");
         }
-        $ReflectionMethod->setAccessible(true);
 
         if (isset($arguments)) {
             return $ReflectionMethod->invokeArgs($Object, $arguments);
@@ -53,7 +52,6 @@ class ReflectionHelper {
         if (!$ReflectionMethod->isStatic()) {
             throw new Exception(__CLASS__.'::'.__FUNCTION__." class '{$class}' method '{$method_name}' is not a static method. Please use invokeProtectedMethod() instead.");
         }
-        $ReflectionMethod->setAccessible(true);
 
         if (isset($arguments)) {
             return $ReflectionMethod->invokeArgs(null, $arguments);
@@ -78,7 +76,6 @@ class ReflectionHelper {
         $class = self::getOriginalClassFromPhpUnitMockClass(get_class($Object));
         $ReflectionClass = new ReflectionClass($class);
         $ReflectionProperty = $ReflectionClass->getProperty($property_name);
-        $ReflectionProperty->setAccessible(true);
 
         $ReflectionProperty->setValue($Object, $value);
     }
@@ -97,7 +94,6 @@ class ReflectionHelper {
         $class = self::getOriginalClassFromPhpUnitMockClass(get_class($Object));
         $ReflectionClass = new ReflectionClass($class);
         $ReflectionProperty = $ReflectionClass->getProperty($property_name);
-        $ReflectionProperty->setAccessible(true);
 
         return $ReflectionProperty->getValue($Object);
     }

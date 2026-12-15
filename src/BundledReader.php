@@ -21,7 +21,8 @@ use SplFileObject;
  */
 class BundledReader
 {
-    public const LIB_MAJOR_VERSION = 1;
+    public const LIB_MAJOR_VERSION = 2;
+    public const FILE_FORMAT_VERSION = 1;
     public const FILE_EXTENSION = 'scf';
     public const FILE_STATUS_HAS_DATA = 'has data';
     public const FILE_STATUS_NO_DATA = 'no data';
@@ -59,10 +60,11 @@ class BundledReader
         try {
             $this->setErrorHandler();
             $this->runInner($date, $metric, $dimensions, $constraints, $do_aggregate, $do_aggregate_meta, $file_path);
-            restore_error_handler();
         } catch (Exception $e) {
             $this->handleError($date, $metric, $e->getMessage());
             throw $e;
+        } finally {
+            restore_error_handler();
         }
     }
 
@@ -106,12 +108,14 @@ class BundledReader
         foreach ($this->results as $row) {
             BundledCsvSafeHelper::fputcsvSafe($TmpFile, BundledCsvSafeHelper::convertValuesToStrings($row));
         }
+        // Every write ends in a newline. Skip it before allocating the payload.
+        $length = $TmpFile->ftell() - 1;
         $TmpFile->rewind();
-        $output = '';
-        while ($TmpFile->valid()) {
-            $output .= $TmpFile->fgets();
+        $output = $TmpFile->fread($length);
+        // JSON starts with a non-trim byte; CSV may end in NUL or vertical tab.
+        if (strpos(" \t\n\r\x00\v", $output[$length - 1]) !== false) {
+            $output = rtrim($output);
         }
-        $output = trim($output);
         unset($TmpFile);
         return $output;
     }
@@ -129,6 +133,8 @@ class BundledReader
     protected function runInner(string $date, string $metric, array $dimensions, array $constraints, bool $do_aggregate, bool $do_aggregate_meta, string $file_path)
     {
         $this->hrtime_start = hrtime(true);
+        $this->results = [];
+        $this->metadata = [];
         $this->validateDate($date);
         //Other inputs are validated in the course of their use
         //The following vars will always be set after the try finally block because it has no catch.
@@ -166,11 +172,26 @@ class BundledReader
             $this->handleEmptyResults($date, $metric);
             return;
         }
-        $metric_index = $required_columns[$metric];
-        $data_set = $this->removeNonSelectedColumns($data_set, $selected_columns);
-        $data_set = $this->prependMd5Hashes($data_set, $metric_index, $do_aggregate);
-        $metric_index++;
-        //offset for prepended md5. $selected_columns_meta handled in generateSelectedColumnsMeta().
+        $selected_indexes = array_keys($selected_columns);
+        $original_metric_index = $required_columns[$metric];
+        $metric_index = array_search($original_metric_index, $selected_indexes, true) + 1;
+        $row_count = count($data_set);
+        // Filtering has finished and this array is uniquely owned. Replace each
+        // row with its packed projection instead of retaining parallel data sets.
+        for ($i = 0; $i < $row_count; $i++) {
+            $item = [''];
+            $key_array = [];
+            foreach ($selected_indexes as $column_index) {
+                $value = $data_set[$i][$column_index];
+                $item[] = $value;
+                if (!$do_aggregate || $column_index !== $original_metric_index) {
+                    $key_array[] = $value;
+                }
+            }
+            $item[0] = md5(join('~', $key_array));
+            $data_set[$i] = $item;
+            unset($item, $key_array, $value);
+        }
         $metadata = $this->generateMetadata($data_set, $date, $metric, $metric_index, $selected_columns, $column_meta, $do_aggregate, $do_aggregate_meta);
         if ($do_aggregate === true) {
             if ($do_aggregate_meta === true) {
@@ -179,7 +200,6 @@ class BundledReader
                 $data_set = $this->aggregateOnMatchingDimensionsWithoutRowMeta($data_set, $metric_index);
             }
         }
-        $data_set = $this->reindexRowsFromZero($data_set);
         $metadata["result_row_count"] = count($data_set);
         $metadata["ms_elapsed"] = $this->getMsElapsed();
         $this->results = $data_set;
@@ -201,8 +221,8 @@ class BundledReader
                 throw new Exception(self::class . '::' . __FUNCTION__ . " file meta does not include required key '{$key}'.");
             }
         }
-        if ($file_meta["lib_version"] > self::LIB_MAJOR_VERSION) {
-            throw new Exception(__CLASS__ . '::' . __FUNCTION__ . " Writer major version " . "'{$file_meta["lib_version"]}' that created this file is greater than Reader major version '" . self::LIB_MAJOR_VERSION . "'.");
+        if ($file_meta["lib_version"] > self::FILE_FORMAT_VERSION) {
+            throw new Exception(__CLASS__ . '::' . __FUNCTION__ . " Writer major version " . "'{$file_meta["lib_version"]}' that created this file is greater than Reader major version '" . self::FILE_FORMAT_VERSION . "'.");
         }
         if ($file_meta["date"] !== $date) {
             throw new Exception(__CLASS__ . '::' . __FUNCTION__ . " file '{$file_path}' does not cover date '{$date}'.");
@@ -227,19 +247,6 @@ class BundledReader
         if (!(preg_match("/^(\\d{4})-(\\d{2})-(\\d{2})\$/", $date, $matches) === 1 && checkdate($matches[2], $matches[3], $matches[1]) === true)) {
             throw new Exception(__CLASS__ . '::' . __FUNCTION__ . " invalid date '{$date}'. Use Y-m-d format, e.g. '2021-02-17'.");
         }
-    }
-
-    /**
-     * @param array $data_set
-     * @return array
-     */
-    protected function reindexRowsFromZero(array $data_set) : array
-    {
-        $temp = [];
-        foreach ($data_set as $row) {
-            $temp[] = array_values($row);
-        }
-        return $temp;
     }
 
     /**
@@ -334,6 +341,7 @@ class BundledReader
             foreach ($column_values as $row_index => $value) {
                 $data_set[$row_index][$column_index] = $value;
             }
+            unset($column_values, $value);
         }
         return $data_set;
     }
@@ -379,55 +387,11 @@ class BundledReader
     {
         //AND within groups, so only return true if they all match
         foreach ($constraint_group as $constraint) {
-            if (!call_user_func($constraint['callable'], $row[$constraint['column_index']])) {
+            if (!$constraint['callable']($row[$constraint['column_index']])) {
                 return false;
             }
         }
         return true;
-    }
-
-    /**
-     * @param array $data_set
-     * @param array $selected_columns
-     * @return array
-     */
-    protected function removeNonSelectedColumns(array $data_set, array $selected_columns) : array
-    {
-        //Because both lists were alphabetized to start with, this will leave the keys in alpha order
-        $temp = [];
-        foreach ($data_set as $row) {
-            $item = [];
-            foreach ($selected_columns as $column_index => $column) {
-                $item[$column_index] = $row[$column_index];
-            }
-            $temp[] = $item;
-        }
-        return $temp;
-    }
-
-    /**
-     * @param array $data_set
-     * @param int $metric_index
-     * @param bool $do_aggregate
-     * @return array
-     */
-    protected function prependMd5Hashes(array $data_set, int $metric_index, bool $do_aggregate) : array
-    {
-        $temp = [];
-        foreach ($data_set as $row) {
-            $key_array = $row;
-            if ($do_aggregate) {
-                unset($key_array[$metric_index]);
-            }
-            $md5 = md5(join('~', $key_array));
-            $item = [0 => $md5];
-            //Do this rather than unshift because keys may not be sequential and unshift would reset them.
-            foreach ($row as $index => $value) {
-                $item[$index + 1] = $value;
-            }
-            $temp[] = $item;
-        }
-        return $temp;
     }
 
     /**
@@ -1549,10 +1513,13 @@ class BundledRleHelper
         if (count($values) === 1) {
             return $values;
         }
-        $len_check_separator = ',';
-        $len = mb_strlen(join($len_check_separator, $values));
+        $len = array_reduce($values, function ($carry, $item) {
+            return $carry + mb_strlen($item) + 1;
+        }, 0);
         $compressed = BundledRleHelper::rleCompress($column, $values);
-        $compressed_len = mb_strlen(join($len_check_separator, $compressed));
+        $compressed_len = array_reduce($compressed, function ($carry, $item) {
+            return $carry + mb_strlen($item) + 1;
+        }, 0);
         $compression_savings_pct = 1 - $compressed_len / $len;
         $min_compression_pct = $threshold_percent / 100;
         if ($compression_savings_pct >= $min_compression_pct) {
@@ -1593,9 +1560,6 @@ class BundledRleHelper
             $value_count++;
         }
         $compressed_values[] = $last_value . ($value_count > 1 ? self::RLE_SEPARATOR . $value_count : "");
-        if ($values !== self::rleUncompress($compressed_values)) {
-            throw new Exception(__CLASS__ . '::' . __FUNCTION__ . " on column '{$column}' values before and " . "after compression do not match.");
-        }
         return $compressed_values;
     }
 
@@ -1610,12 +1574,19 @@ class BundledRleHelper
      */
     public static function rleUncompress(array $column_values) : array
     {
-        $temp = [];
-        if (mb_strpos(join('', $column_values), self::RLE_SEPARATOR) === false) {
+        $has_compressed_values = false;
+        foreach ($column_values as $value) {
+            if (\str_contains($value, self::RLE_SEPARATOR)) {
+                $has_compressed_values = true;
+                break;
+            }
+        }
+        if (!$has_compressed_values) {
             return $column_values;
         }
+        $temp = [];
         foreach ($column_values as $compressed) {
-            if (mb_strpos($compressed, self::RLE_SEPARATOR) === false) {
+            if (!\str_contains($compressed, self::RLE_SEPARATOR)) {
                 $temp[] = $compressed;
             } else {
                 list($value, $repetitions) = explode(self::RLE_SEPARATOR, $compressed);

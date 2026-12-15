@@ -169,9 +169,9 @@ class CombinedWriter extends WriterAbstract {
                 "Expected '{$this->MetricDefinition->getName()}', got '{$file_meta['metric']}'.");
         }
 
-        if ($file_meta["lib_version"] !== Reader::LIB_MAJOR_VERSION) {
+        if ($file_meta["lib_version"] !== Reader::FILE_FORMAT_VERSION) {
             throw new Exception(__CLASS__.'::'.__FUNCTION__." file '{$file_path}' did not have correct library " .
-                "version. Expected " . Reader::LIB_MAJOR_VERSION . ", got {$file_meta['lib_version']}.");
+                "version. Expected " . Reader::FILE_FORMAT_VERSION . ", got {$file_meta['lib_version']}.");
         }
 
         if ($file_meta["status"] === Reader::FILE_STATUS_NO_DATA) {
@@ -375,7 +375,7 @@ class CombinedWriter extends WriterAbstract {
             "date" => $this->date,
             "metric" => $this->MetricDefinition->getName(),
             "status" => Reader::FILE_STATUS_HAS_DATA,
-            "lib_version" => Reader::LIB_MAJOR_VERSION,
+            "lib_version" => Reader::FILE_FORMAT_VERSION,
             "min" => min(array_column($file_metas,"min")),
             "max" => max(array_column($file_metas,"max")),
             "sum" => array_sum(array_column($file_metas,"sum")),

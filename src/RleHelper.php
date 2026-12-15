@@ -4,18 +4,6 @@ namespace EnvoyMediaGroup\Columna;
 
 use Exception;
 
-// define arrau_any function if we are in a PHP version that does not have it
-if (!function_exists('array_any')) {
-    function array_any(array $array, callable $callback): bool {
-        foreach ($array as $value) {
-            if ($callback($value)) {
-                return true; // Return true if any element satisfies the condition
-            }
-        }
-        return false; // Return false if no element satisfies the condition
-    }
-}
-
 class RleHelper {
 
     public const RLE_SEPARATOR = "\036"; //Record Separator, chr(30), hex 036
@@ -100,12 +88,19 @@ class RleHelper {
      * @return array
      */
     public static function rleUncompress(array $column_values): array {
-        $temp = [];
-        if (!array_any($column_values, function($value) { return mb_strpos($value, self::RLE_SEPARATOR) !== false; })) {
+        $has_compressed_values = false;
+        foreach ($column_values as $value) {
+            if (\str_contains($value, self::RLE_SEPARATOR)) {
+                $has_compressed_values = true;
+                break;
+            }
+        }
+        if (!$has_compressed_values) {
             return $column_values;
         }
+        $temp = [];
         foreach ($column_values as $compressed) {
-            if (mb_strpos($compressed,self::RLE_SEPARATOR) === false) {
+            if (!\str_contains($compressed,self::RLE_SEPARATOR)) {
                 $temp[] = $compressed;
             } else {
                 list ($value,$repetitions) = explode(self::RLE_SEPARATOR,$compressed);

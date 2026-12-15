@@ -81,7 +81,7 @@ trait ReaderTestTrait {
     /**
      * @return array
      */
-    public function readerProvider(): array {
+    public static function readerProvider(): array {
         return [
             'individual reader' => [new Reader()],
             'bundled reader' => [new BundledReader()],
@@ -91,7 +91,7 @@ trait ReaderTestTrait {
     /**
      * @return array
      */
-    public function readerClassProvider(): array {
+    public static function readerClassProvider(): array {
         return [
             'individual reader' => [Reader::class],
             'bundled reader' => [BundledReader::class],
