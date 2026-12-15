@@ -2,7 +2,6 @@
 
 namespace EnvoyMediaGroup\Columna;
 
-use JsonException;
 use Throwable;
 use Exception;
 use SplFileObject;
@@ -58,17 +57,18 @@ class Writer extends WriterAbstract {
         [$row_based_headers,$row_based_data] = $this->alphaSortHeadersAndData($row_based_headers,$row_based_data);
         $this->validateRowBasedHeaders($row_based_headers);
         $this->validateRowBasedData($row_based_data);
-        $row_based_data = $this->replaceNullsWithEmptyValues($row_based_data);
         $row_based_data = $this->convertRowsToStrings($row_based_data);
         if ($do_cardinality_sort) {
             $this->sortByCardinality($row_based_data);
         }
         $columnar_data = $this->transposeRowsToColumns($row_based_data);
+        unset($row_based_data);
+        $metric_stats = $this->generateMetricStats($columnar_data[$this->MetricDefinition->getName()]);
         if ($do_rle_compression) {
             $columnar_data = $this->compressColumnarData($columnar_data);
         }
 
-        $this->writeOutputFileWithData($columnar_data);
+        $this->writeOutputFileWithData($columnar_data,$metric_stats);
 
         return [
             "status" => Reader::FILE_STATUS_HAS_DATA,
@@ -96,32 +96,24 @@ class Writer extends WriterAbstract {
 
     /**
      * @param array $row_based_data
-     * @throws JsonException
+     * @throws Exception
      * @return array
      */
     protected function convertRowsToStrings(array $row_based_data): array {
         $new_array = [];
+        $empty_values = [];
+        foreach ($this->indexes_to_column_names as $j => $column) {
+            $empty_values[$j] = $this->getColumnDefinition($column)->getEmptyValue();
+        }
         foreach ($row_based_data as $i => $row) {
-            $new_array[$i] = CsvSafeHelper::convertValuesToStrings($row);
+            $new_row = [];
+            foreach ($row as $j => $value) {
+                $value = $value ?? $empty_values[$j];
+                $new_row[$j] = is_bool($value) ? strval(intval($value)) : strval($value);
+            }
+            $new_array[$i] = $new_row;
         }
         return $new_array;
-    }
-
-    /**
-     * @param array $row_based_data
-     * @throws Exception
-     * @return array
-     */
-    protected function replaceNullsWithEmptyValues(array $row_based_data): array {
-        foreach ($row_based_data as &$row) {
-            foreach ($row as $j => &$value) {
-                if (is_null($value)) {
-                    $Column = $this->getColumnDefinition($this->indexes_to_column_names[$j]);
-                    $value = $Column->getEmptyValue();
-                }
-            }
-        }
-        return $row_based_data;
     }
 
     /**
@@ -218,8 +210,9 @@ class Writer extends WriterAbstract {
             throw new Exception(__CLASS__.'::'.__FUNCTION__." input array was empty.");
         }
 
+        $expected_column_count = count($this->indexes_to_column_names);
         foreach ($row_based_data as $i => $row) {
-            if (array_keys($row) !== array_keys($this->indexes_to_column_names)) {
+            if (count($row) !== $expected_column_count || !array_is_list($row)) {
                 throw new Exception(__CLASS__.'::'.__FUNCTION__." row based data did not match expected headers " .
                     "at row {$i}.");
             }
@@ -263,15 +256,16 @@ class Writer extends WriterAbstract {
 
     /**
      * @param array $columnar_data
+     * @param array $metric_stats
      * @throws Throwable
      */
-    protected function writeOutputFileWithData(array $columnar_data): void {
+    protected function writeOutputFileWithData(array $columnar_data, array $metric_stats): void {
         $TmpFile = null;
         $OutputFile = null;
         try {
             $TmpFile = $this->FileHelper->openNewTmpFileForReadAndWrite();
             $column_byte_offsets = $this->writeTmpFileWithoutMetaAndGenerateOffsets($TmpFile,$columnar_data);
-            $meta = $this->generateMetaWithData($columnar_data[$this->MetricDefinition->getName()], $column_byte_offsets);
+            $meta = $this->generateMetaWithData($metric_stats,$column_byte_offsets);
             $OutputFile = $this->FileHelper->openFileForWrite($this->output_file_path,$this->lock_output_file);
             $this->writeCombinedFileFromTmpFileAndMeta($TmpFile,$OutputFile,$meta);
         } finally {

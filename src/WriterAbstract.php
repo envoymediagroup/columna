@@ -161,23 +161,33 @@ abstract class WriterAbstract {
     }
 
     /**
-     * @param array $metric_values
+     * @param array $metric_stats
      * @param array $column_byte_offsets
      * @throws Exception
      * @return array
      */
-    protected function generateMetaWithData(array $metric_values, array $column_byte_offsets): array {
-        $metric_values = RleHelper::rleUncompress($metric_values);
+    protected function generateMetaWithData(array $metric_stats, array $column_byte_offsets): array {
         return [
             "date" => $this->date,
             "metric" => $this->MetricDefinition->getName(),
             "status" => Reader::FILE_STATUS_HAS_DATA,
             "lib_version" => Reader::FILE_FORMAT_VERSION,
+        ] + $metric_stats + [
+            "column_meta" => $this->generateColumnMeta($column_byte_offsets),
+        ];
+    }
+
+    /**
+     * @param array $metric_values
+     * @throws \ValueError
+     * @return array
+     */
+    protected function generateMetricStats(array $metric_values): array {
+        return [
             "min" => ($this->MetricDefinition->getDataType() === 'int' ? intval(min($metric_values)) : floatval(min($metric_values))),
             "max" => ($this->MetricDefinition->getDataType() === 'int' ? intval(max($metric_values)) : floatval(max($metric_values))),
             "sum" => ($this->MetricDefinition->getDataType() === 'int' ? intval(array_sum($metric_values)) : floatval(array_sum($metric_values))),
             "count" => count($metric_values),
-            "column_meta" => $this->generateColumnMeta($column_byte_offsets),
         ];
     }
 
