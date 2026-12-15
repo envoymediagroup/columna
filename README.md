@@ -18,11 +18,15 @@ This library has been in production use as the backbone of Envoy's analytics and
 
 Add this library to your project using [Composer](https://getcomposer.org/):
 ```sh
-composer require envoymediagroup/columna
+composer require envoymediagroup/columna:^2.0
 ```
+
+Columna 2.0 requires PHP ^8.5. Projects that already depend on `^1.0` keep getting 1.x releases until they opt in by changing their constraint to `^2.0`. Stay on `^1.0` if your project can't move to PHP 8.5 yet.
 
 ## File format
 What file format does this library use to store data? The file extension `.scf` is for Simple Columnar Format, and it is simple: all the metadata about the file, its columns, and their definitions and offsets are stored on line 1 in a JSON header. The rest of the record is CSV-like data in a columnar arrangement (each column corresponding to one line in the file) using RLE compression and a Record Separator character as the RLE delimiter. There is some extra escaping applied to the strings to increase the range of valid values that can be stored and retrieved. [See a sample file here.](https://github.com/envoymediagroup/columna/blob/main/tests/fixtures/clicks--has_data_no_csort.scf)
+
+The `lib_version` field in the header is the SCF format version, not the package version. Columna 2.0 writes and reads format version 1.
 
 ## Usage
 
@@ -294,8 +298,9 @@ Array(
   'result_row_count' => 17,   // Number of records in the result set after aggregation
   'column_meta' => Array( // Description of the columns in the result set
     0 => Array(
-      // MD5 is automatically prepended. Records with matching dimension values will have matching md5 hashes.
-      // This is helpful if you need to aggregate multiple Reader results together.
+      // MD5 is automatically prepended. In aggregated results it covers only the requested dimensions,
+      // so it identifies a grouping and can be used to aggregate multiple Reader results together.
+      // In raw results it also covers the metric value. See Results below.
       'definition' => Array(
         'axis_type' => 'dimension',
         'name' => 'md5',
@@ -344,6 +349,8 @@ Array(
 
 #### Results
 Result data set looks like this. Note that you can reference the 'index' field in the 'column_meta' of the metadata to map the indexes in each record to the appropriate column names.
+
+How the `md5` column is built depends on `do_aggregate`. In raw (non-aggregated) results, the hash covers the metric value as well as the requested dimensions. In aggregated results, it covers only the dimensions, so it identifies a grouping. Raw results can contain several records with the same MD5. `Reader::getResults()` keeps every raw record, but `Response::getResults()` is keyed by MD5 and keeps only the last record for a duplicate key. If you need every raw record, read them from `Reader::getResults()` rather than through `Response`.
 ```php
 Array(
     0 => Array (
@@ -388,15 +395,28 @@ If you have a suggestion that would make this better, please fork the repo and c
 Don't forget to give the project a star! Thanks again!
 
 1. Fork the Project
-2. Copy `.env.base` to `.env` (required) and update any environment variables (optional)
-3. Run `docker-compose up`
-2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
-3. Make changes
-4. Run `docker exec -it columna composer run test` to make sure the unit tests pass
-5. Run `docker exec -it columna composer run bundle` to create a new `BundledReader.php`
-3. Commit your Changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the Branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
+1. Copy `.env.base` to `.env` (required) and update any environment variables (optional)
+1. Run `docker-compose up`
+1. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
+1. Make changes
+1. Run `docker exec -it columna composer run bundle` to create a new `BundledReader.php`
+1. Run `docker exec -it columna composer run test` to make sure the unit tests pass
+1. Commit your Changes (`git commit -m 'Add some AmazingFeature'`)
+1. Push to the Branch (`git push origin feature/AmazingFeature`)
+1. Open a Pull Request
+
+### Benchmark
+To check a change for performance or output regressions, run the benchmark against a source directory:
+```sh
+php -d memory_limit=1G tools/benchmark.php src 100000 5
+```
+The arguments are:
+
+1. The source directory to load. Point it at the `src` of another checkout to compare two versions.
+1. The number of rows to generate for each case.
+1. The number of measured repeats for each case.
+
+Run both sides in the same environment. Their output fingerprints should match. The fingerprints already leave out the host and elapsed time, so you don't need to strip any fields before comparing them.
 
 
 ## License
