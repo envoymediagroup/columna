@@ -29,6 +29,7 @@ class BundledReader
     public const RESULT_STATUS_EMPTY = 'empty';
     public const RESULT_STATUS_SUCCESS = 'success';
     public const RESULT_STATUS_ERROR = 'error';
+    private const BLOCK_SIZE = 4096;
     /** @var float */
     protected $hrtime_start;
     /** @var array */
@@ -140,6 +141,7 @@ class BundledReader
         //The following vars will always be set after the try finally block because it has no catch.
         //  The null declarations satisfy IDE static analysis that these vars will not be undefined.
         $data_set = null;
+        $blocks = null;
         $required_columns = null;
         $selected_columns = null;
         $column_meta = null;
@@ -158,10 +160,25 @@ class BundledReader
             $column_meta = $file_meta["column_meta"];
             $constraints = (new BundledConstraintParser())->unserializeConstraints($constraints, $column_meta);
             list($selected_columns, $required_columns) = $this->generateSelectedAndRequiredColumns($metric, $dimensions, $constraints);
-            $data_set = $this->readFileOnlyRequiredColumns($File, $column_meta, $header, $required_columns);
+            $metric_type = $column_meta[$metric]['definition']['data_type'] ?? null;
+            // Subclasses retain row hooks; nonnumeric metrics retain legacy accumulation and diagnostics.
+            if (static::class === self::class && in_array($metric_type, [BundledColumnDefinition::DATA_TYPE_INT, BundledColumnDefinition::DATA_TYPE_FLOAT, BundledColumnDefinition::DATA_TYPE_BOOL], true)) {
+                $blocks = $this->loadBlocks($File, $column_meta, $header, $required_columns);
+            }
+            if ($blocks === null) {
+                $data_set = $this->readFileOnlyRequiredColumns($File, $column_meta, $header, $required_columns);
+            }
         } finally {
             $this->closeFile($File);
         }
+        if ($blocks !== null) {
+            $this->consumeBlocks($blocks, $date, $metric, $constraints, $required_columns, $selected_columns, $column_meta, $do_aggregate, $do_aggregate_meta);
+            return;
+        }
+        $this->consumeRows($data_set, $date, $metric, $constraints, $required_columns, $selected_columns, $column_meta, $do_aggregate, $do_aggregate_meta);
+    }
+    private function consumeRows(array &$data_set, string $date, string $metric, array $constraints, array $required_columns, array $selected_columns, array $column_meta, bool $do_aggregate, bool $do_aggregate_meta) : void
+    {
         if ($data_set === []) {
             $this->handleEmptyResults($date, $metric);
             return;
@@ -200,6 +217,116 @@ class BundledReader
                 $data_set = $this->aggregateOnMatchingDimensionsWithoutRowMeta($data_set, $metric_index);
             }
         }
+        $metadata["result_row_count"] = count($data_set);
+        $metadata["ms_elapsed"] = $this->getMsElapsed();
+        $this->results = $data_set;
+        $this->metadata = $metadata;
+    }
+    private function consumeBlocks(array &$blocks, string $date, string $metric, array $constraints, array $required_columns, array $selected_columns, array $column_meta, bool $do_aggregate, bool $do_aggregate_meta) : void
+    {
+        if ($blocks === []) {
+            $this->handleEmptyResults($date, $metric);
+            return;
+        }
+        $constraints = $this->addColumnIndexesToConstraints($constraints, $required_columns);
+        $selected_indexes = array_keys($selected_columns);
+        $original_metric_index = $required_columns[$metric];
+        $metric_index = array_search($original_metric_index, $selected_indexes, true) + 1;
+        $dimension_indexes = $selected_indexes;
+        unset($dimension_indexes[$metric_index - 1]);
+        $empty_md5 = $do_aggregate && $dimension_indexes === [] ? md5('') : null;
+        $data_set = [];
+        $sum = 0;
+        $count = 0;
+        $min = null;
+        $max = null;
+        $block_count = count($blocks);
+        for ($block_index = 0; $block_index < $block_count; $block_index++) {
+            // The reference avoids a second blocks owner; detach each block before consuming and releasing it.
+            $block = $blocks[$block_index];
+            unset($blocks[$block_index]);
+            $row_count = count($block[$original_metric_index]);
+            for ($row_index = 0; $row_index < $row_count; $row_index++) {
+                $matches = false;
+                foreach ($constraints as $constraint_group) {
+                    foreach ($constraint_group as $constraint) {
+                        if (!$constraint['callable']($block[$constraint['column_index']][$row_index])) {
+                            continue 2;
+                        }
+                    }
+                    $matches = true;
+                    break;
+                }
+                if (!$matches) {
+                    continue;
+                }
+                $value = $block[$original_metric_index][$row_index];
+                if ($count === 0) {
+                    $min = $value;
+                    $max = $value;
+                }
+                $sum += $value;
+                $count++;
+                if ($value < $min) {
+                    $min = $value;
+                }
+                if ($value > $max) {
+                    $max = $value;
+                }
+                if (!$do_aggregate) {
+                    $item = [''];
+                    $key_array = [];
+                    foreach ($selected_indexes as $column_index) {
+                        $cell = $block[$column_index][$row_index];
+                        $item[] = $cell;
+                        $key_array[] = $cell;
+                    }
+                    $item[0] = md5(join('~', $key_array));
+                    $data_set[] = $item;
+                    unset($item, $key_array, $cell);
+                    continue;
+                }
+                $key_array = [];
+                if ($empty_md5 !== null) {
+                    $md5 = $empty_md5;
+                } else {
+                    foreach ($dimension_indexes as $column_index) {
+                        $key_array[] = $block[$column_index][$row_index];
+                    }
+                    $md5 = md5(join('~', $key_array));
+                }
+                unset($key_array);
+                if (isset($data_set[$md5])) {
+                    if ($do_aggregate_meta) {
+                        $data_set[$md5][$metric_index]["sum"] += $value;
+                        $data_set[$md5][$metric_index]["min"] = min($value, $data_set[$md5][$metric_index]["min"]);
+                        $data_set[$md5][$metric_index]["max"] = max($value, $data_set[$md5][$metric_index]["max"]);
+                        $data_set[$md5][$metric_index]["cnt"] += 1;
+                    } else {
+                        $data_set[$md5][$metric_index] += $value;
+                    }
+                    continue;
+                }
+                $item = [$md5];
+                foreach ($selected_indexes as $column_index) {
+                    $item[] = $block[$column_index][$row_index];
+                }
+                if ($do_aggregate_meta) {
+                    $item[$metric_index] = ["sum" => $value, "min" => $value, "max" => $value, "cnt" => 1];
+                }
+                $data_set[$md5] = $item;
+                unset($item);
+            }
+            unset($block);
+        }
+        if ($data_set === []) {
+            $this->handleEmptyResults($date, $metric);
+            return;
+        }
+        if ($do_aggregate) {
+            $data_set = array_values($data_set);
+        }
+        $metadata = $this->assembleMetadata($date, $metric, $selected_columns, $column_meta, $do_aggregate, $do_aggregate_meta, $min, $max, $sum, $count);
         $metadata["result_row_count"] = count($data_set);
         $metadata["ms_elapsed"] = $this->getMsElapsed();
         $this->results = $data_set;
@@ -331,19 +458,43 @@ class BundledReader
         $data_set = [];
         $header_len = mb_strlen($header);
         foreach ($required_columns as $column => $column_index) {
-            if (!isset($column_meta[$column])) {
-                throw new Exception(__CLASS__ . '::' . __FUNCTION__ . " required column '{$column}' does not exist in file " . "'{$File->getPathname()}'.");
-            }
-            $File->fseek($column_meta[$column]['offset'] + $header_len);
-            $column_values = BundledCsvSafeHelper::fgetcsvSafe($File);
-            $column_values = BundledRleHelper::rleUncompress($column_values);
-            $column_values = BundledDataTypeHelper::applyDataTypeMultiple($column_values, $column_meta[$column]["definition"]);
+            $column_values = $this->readColumn($File, $column_meta, $column, $header_len);
             foreach ($column_values as $row_index => $value) {
                 $data_set[$row_index][$column_index] = $value;
             }
             unset($column_values, $value);
         }
         return $data_set;
+    }
+    private function readColumn(SplFileObject $File, array $column_meta, string $column, int $header_len) : array
+    {
+        if (!isset($column_meta[$column])) {
+            throw new Exception(__CLASS__ . '::readFileOnlyRequiredColumns' . " required column '{$column}' does not exist in file " . "'{$File->getPathname()}'.");
+        }
+        $File->fseek($column_meta[$column]['offset'] + $header_len);
+        $column_values = BundledCsvSafeHelper::fgetcsvSafe($File);
+        $column_values = BundledRleHelper::rleUncompress($column_values);
+        return BundledDataTypeHelper::applyDataTypeMultiple($column_values, $column_meta[$column]["definition"]);
+    }
+    private function loadBlocks(SplFileObject $File, array $column_meta, string $header, array $required_columns) : ?array
+    {
+        $blocks = [];
+        $header_len = mb_strlen($header);
+        $row_count = null;
+        foreach ($required_columns as $column => $column_index) {
+            $column_values = $this->readColumn($File, $column_meta, $column, $header_len);
+            $column_count = count($column_values);
+            if ($row_count !== null && $row_count !== $column_count) {
+                // Reload legacy rows under the lock to preserve missing-cell access diagnostics.
+                return null;
+            }
+            $row_count = $column_count;
+            foreach (array_chunk($column_values, self::BLOCK_SIZE) as $block_index => $slice) {
+                $blocks[$block_index][$column_index] = $slice;
+            }
+            unset($column_values, $slice);
+        }
+        return $blocks;
     }
 
     /**
@@ -424,6 +575,10 @@ class BundledReader
                 $max = $value;
             }
         }
+        return $this->assembleMetadata($date, $metric, $selected_columns, $column_meta, $do_aggregate, $do_aggregate_meta, $min, $max, $sum, $count);
+    }
+    private function assembleMetadata(string $date, string $metric, array $selected_columns, array $column_meta, bool $do_aggregate, bool $do_aggregate_meta, $min, $max, $sum, int $count) : array
+    {
         return ["date" => $date, "metric" => $metric, "status" => self::RESULT_STATUS_SUCCESS, "min" => $min, "max" => $max, "sum" => $sum, "matched_row_count" => $count, "column_meta" => $this->generateSelectedColumnsMeta($selected_columns, $column_meta), "is_aggregated" => $do_aggregate, "aggregate_includes_meta" => $do_aggregate && $do_aggregate_meta, "host" => $this->getHostId()];
     }
 

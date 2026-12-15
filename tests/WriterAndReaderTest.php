@@ -7,6 +7,7 @@ use EnvoyMediaGroup\Columna\Constraint;
 use EnvoyMediaGroup\Columna\ColumnDefinition;
 use EnvoyMediaGroup\Columna\Writer;
 use EnvoyMediaGroup\Columna\Reader;
+use EnvoyMediaGroup\Columna\Response;
 
 /**
  * @covers Writer
@@ -352,6 +353,73 @@ END;
         $expected_response = str_replace($expected_ms_elapsed_string,$response_ms_elapsed,$expected_response);
 
         $this->assertSame($expected_response,$response);
+    }
+
+    /** @dataProvider readerProvider */
+    public function testSparseMatchesAcrossBlocksPreserveAggregationOrder($Reader) {
+        $dimensions = [
+            new ColumnDefinition('dimension','a','string',null,''),
+            new ColumnDefinition('dimension','hidden','int',null,0),
+            new ColumnDefinition('dimension','z','string',null,''),
+        ];
+        $rows = array_fill(0,8201,['filler',999,0,'none']);
+        // Two full 4096-row blocks and a partial block; hidden is never projected.
+        $rows[1] = ['b',4,3,'x'];
+        $rows[4095] = ['a',-2,2,'y'];
+        $rows[4096] = ['b',7,2,'x'];
+        $rows[8191] = ['a',5,1,'y'];
+        $rows[8200] = ['b',4,1,'x'];
+        $rows[17] = ['b',999,0,'x']; // Fails the AND even though a matches.
+        (new Writer())->writeFile(
+            self::TEST_DATE,$this->getMetricDefinitionClicks(),$dimensions,
+            ['a','clicks','hidden','z'],$rows,self::TEST_OUTPUT_FILE,true,false
+        );
+        $constraints = [
+            [(new Constraint('a',Constraint::EQUALS,'b'))->toArray(),
+             (new Constraint('hidden',Constraint::GREATER_THAN,0))->toArray()],
+            [(new Constraint('hidden',Constraint::EQUALS,2))->toArray()],
+            [(new Constraint('hidden',Constraint::EQUALS,1))->toArray()],
+        ];
+        $b = md5('b~x');
+        $a = md5('a~y');
+        foreach ([[true,false],[true,true],[false,false]] as [$aggregate,$meta]) {
+            $Reader->run(self::TEST_DATE,'clicks',['z','a'],$constraints,$aggregate,$meta,self::TEST_OUTPUT_FILE);
+            $expected = $aggregate ? [[$b,'b',15,'x'],[$a,'a',3,'y']] : [
+                [md5('b~4~x'),'b',4,'x'],[md5('a~-2~y'),'a',-2,'y'],
+                [md5('b~7~x'),'b',7,'x'],[md5('a~5~y'),'a',5,'y'],
+                [md5('b~4~x'),'b',4,'x'],
+            ];
+            if ($meta) {
+                $expected = [[$b,'b',['sum'=>15,'min'=>4,'max'=>7,'cnt'=>3],'x'],
+                    [$a,'a',['sum'=>3,'min'=>-2,'max'=>5,'cnt'=>2],'y']];
+            }
+            $this->assertSame($expected,$Reader->getResults());
+            $metadata = $Reader->getMetadata();
+            $this->assertSame([-2,7,18,5,$aggregate ? 2 : 5,$aggregate,$meta],[
+                $metadata['min'],$metadata['max'],$metadata['sum'],$metadata['matched_row_count'],
+                $metadata['result_row_count'],$metadata['is_aggregated'],$metadata['aggregate_includes_meta'],
+            ]);
+            $this->assertSame('clicks',$metadata['column_meta'][2]['definition']['name']);
+            $response = new Response($Reader->getResponsePayload());
+            $this->assertSame($aggregate ? $expected : array_slice($expected,0,4),array_values($response->getResults()));
+        }
+    }
+
+    /** @dataProvider readerProvider */
+    public function testRawHashCollisionKeepsEveryReaderRowAndLastResponseRow($Reader) {
+        $dimensions = [new ColumnDefinition('dimension','a','string',null,''),
+            new ColumnDefinition('dimension','z','string',null,'')];
+        (new Writer())->writeFile(
+            self::TEST_DATE,$this->getMetricDefinitionClicks(),$dimensions,['a','clicks','z'],
+            [['a~2',2,'c'],['a',2,'2~c']],self::TEST_OUTPUT_FILE,true,false
+        );
+        $Reader->run(self::TEST_DATE,'clicks',['a','z'],[
+            [(new Constraint('clicks',Constraint::EQUALS,2))->toArray()],
+        ],false,false,self::TEST_OUTPUT_FILE);
+        $hash = md5('a~2~2~c');
+        $this->assertSame([[$hash,'a~2',2,'c'],[$hash,'a',2,'2~c']],$Reader->getResults());
+        $response = new Response($Reader->getResponsePayload());
+        $this->assertSame([$hash=>[$hash,'a',2,'2~c']],$response->getResults());
     }
 
     /**

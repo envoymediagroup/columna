@@ -369,6 +369,116 @@ class ReaderTest extends TestCase {
     }
 
     /**
+     * @dataProvider readerProvider
+     */
+    public function testEmptyConstraintGroupsClearResultsOnReuse($Reader) {
+        $workload = $this->getWorkloadArray();
+        foreach ([[], [[]]] as $constraints) {
+            $reader_class = get_class($Reader);
+            $Reader = new $reader_class();
+            $empty_workload = $workload;
+            $empty_workload['constraints'] = $constraints;
+            $Reader->runFromWorkload(json_encode($empty_workload));
+            $this->assertSame([], $Reader->getResults());
+            $this->assertSame('empty', $Reader->getMetadata()['status']);
+
+            $Reader->runFromWorkload(json_encode($workload));
+            $this->assertNotEmpty($Reader->getResults());
+            $this->assertSame('success', $Reader->getMetadata()['status']);
+
+            $Reader->run($workload['date'], $workload['metric'], $workload['dimensions'], $constraints, true, false, $workload['file']);
+
+            $this->assertSame([], $Reader->getResults());
+            $metadata = $Reader->getMetadata();
+            $this->assertSame([
+                'date' => '2022-07-08',
+                'metric' => 'clicks',
+                'status' => 'empty',
+                'host' => $metadata['host'],
+                'ms_elapsed' => $metadata['ms_elapsed'],
+            ], $metadata);
+        }
+    }
+
+    public function testSubclassCanFilterOutMatchingRows() {
+        $workload = $this->getWorkloadArray();
+        $Reader = new Reader();
+        $Reader->runFromWorkload(json_encode($workload));
+        $this->assertNotEmpty($Reader->getResults());
+
+        $Reader = new class extends Reader {
+            protected function applyConstraints(array $data_set, array $constraints): array {
+                return [];
+            }
+        };
+        $Reader->runFromWorkload(json_encode($workload));
+
+        $this->assertSame([], $Reader->getResults());
+        $this->assertSame('empty', $Reader->getMetadata()['status']);
+    }
+
+    /**
+     * @dataProvider readerProvider
+     */
+    public function testUnequalColumnsReportMissingColumnAndClearResults($Reader) {
+        $workload = $this->getWorkloadArray();
+        $Reader->runFromWorkload(json_encode($workload));
+        $this->assertNotEmpty($Reader->getResults());
+
+        $file = tempnam(sys_get_temp_dir(), 'columna-unequal-');
+        $previous_reporting = error_reporting(E_ALL);
+        try {
+            $header = [
+                'date' => '2022-07-08',
+                'metric' => 'clicks',
+                'status' => 'has data',
+                'lib_version' => 1,
+                'column_meta' => [
+                    'clicks' => [
+                        'definition' => ['axis_type' => 'metric', 'name' => 'clicks', 'data_type' => 'int', 'precision' => null, 'empty_value' => 0],
+                        'offset' => 0,
+                    ],
+                    'platform_id' => [
+                        'definition' => ['axis_type' => 'dimension', 'name' => 'platform_id', 'data_type' => 'int', 'precision' => null, 'empty_value' => 0],
+                        'offset' => 6,
+                    ],
+                ],
+            ];
+            // The third row lacks column 1; its row index is 2.
+            file_put_contents($file, json_encode($header)."\n1,2,3\n4,5\n");
+            $workload['file'] = $file;
+            $workload['dimensions'] = ['platform_id'];
+            $workload['constraints'] = [[[
+                'name' => 'platform_id',
+                'comparator' => Constraint::GREATER_THAN,
+                'value' => 0,
+            ]]];
+
+            $thrown = false;
+            try {
+                $Reader->runFromWorkload(json_encode($workload));
+            } catch (\ErrorException $e) {
+                $thrown = true;
+                $this->assertSame('Undefined array key 1', $e->getMessage());
+            }
+            $this->assertTrue($thrown);
+            $this->assertSame([], $Reader->getResults());
+            $metadata = $Reader->getMetadata();
+            $this->assertSame([
+                'date' => '2022-07-08',
+                'metric' => 'clicks',
+                'status' => 'error',
+                'error' => 'Undefined array key 1',
+                'host' => $metadata['host'],
+                'ms_elapsed' => $metadata['ms_elapsed'],
+            ], $metadata);
+        } finally {
+            error_reporting($previous_reporting);
+            unlink($file);
+        }
+    }
+
+    /**
      * @return array
      */
     protected function getWorkloadArray(): array {
