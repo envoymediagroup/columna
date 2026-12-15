@@ -8,7 +8,7 @@ use JsonException;
 
 abstract class WriterAbstract {
 
-    /** @var $FileHelper */
+    /** @var FileHelper */
     protected $FileHelper;
     /** @var string */
     protected $date;
@@ -121,7 +121,7 @@ abstract class WriterAbstract {
     }
 
     /**
-     * Write the meta on the first line, then transfer the rest line by line.
+     * Write the meta on the first line, then transfer the rest in bounded chunks.
      * @param SplFileObject $TmpFile
      * @param SplFileObject $OutputFile
      * @param array $meta
@@ -131,9 +131,7 @@ abstract class WriterAbstract {
     protected function writeCombinedFileFromTmpFileAndMeta(SplFileObject $TmpFile, SplFileObject $OutputFile, array $meta): void {
         $OutputFile->fwrite(json_encode($meta,JSON_THROW_ON_ERROR) . "\n");
         $TmpFile->rewind();
-        while (!$TmpFile->eof()) {
-            $OutputFile->fwrite($TmpFile->fgets());
-        }
+        $this->FileHelper->copyFileContents($TmpFile,$OutputFile);
     }
 
     /**

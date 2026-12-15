@@ -27,4 +27,29 @@ class FileHelperTest extends TestCase {
         $this->assertFileDoesNotExist(self::TEST_FILE);
     }
 
+    public function testMoveFilePreservesContentsAcrossChunkBoundaries() {
+        $destination = self::TEST_FILE . '.scf';
+        $Helper = new FileHelper();
+        try {
+            // The long column line crosses two 128 KiB boundaries and ends with a short chunk.
+            foreach (['', "header\nsmall\x1evalue\n", "header\n" . str_repeat('column,',40000) . "tail\n"] as $contents) {
+                foreach ([false,true] as $preserve_original) {
+                    foreach ([false,true] as $lock_destination) {
+                        file_put_contents(self::TEST_FILE,$contents);
+                        file_put_contents($destination,'old destination contents');
+                        $Helper->moveFile(self::TEST_FILE,$destination,$lock_destination,$preserve_original);
+                        $this->assertSame($contents,file_get_contents($destination));
+                        if ($preserve_original) {
+                            $this->assertSame($contents,file_get_contents(self::TEST_FILE));
+                        } else {
+                            $this->assertFileDoesNotExist(self::TEST_FILE);
+                        }
+                    }
+                }
+            }
+        } finally {
+            @unlink($destination);
+        }
+    }
+
 }
