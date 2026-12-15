@@ -479,6 +479,84 @@ class ReaderTest extends TestCase {
     }
 
     /**
+     * @dataProvider readerProvider
+     */
+    public function testCountHintDoesNotChangeOrderedTypedRows($Reader) {
+        $file = tempnam(sys_get_temp_dir(), 'columna-count-');
+        try {
+            $header = [
+                'date' => '2022-07-08',
+                'metric' => 'clicks',
+                'status' => 'has data',
+                'lib_version' => 1,
+                'column_meta' => [
+                    'clicks' => [
+                        'definition' => ['axis_type' => 'metric', 'name' => 'clicks', 'data_type' => 'float', 'precision' => 2, 'empty_value' => 0.0],
+                        'offset' => 0,
+                    ],
+                ],
+            ];
+            $constraints = [[['name' => 'clicks', 'comparator' => Constraint::GREATER_THAN, 'value' => -3]]];
+            $expected = [1.23, -2.35, 0.0, 4.57, 4.57, 4.57, 8.77, 8.77];
+            $columns = [
+                // Singletons hide the first marker; zero drops a token and 0003 repeats three times.
+                'rle' => "1.234,-2.345,0,9\0360,4.567\0360003,8.765\0362\n",
+                'plain' => "1.234,-2.345,0,4.567,4.567,4.567,8.765,8.765\n",
+            ];
+            $hints = ['missing' => [], 'under' => ['count' => 1], 'over' => ['count' => 100],
+                'token count' => ['count' => 6], 'string' => ['count' => '8'],
+                'array' => ['count' => [8]], 'zero' => ['count' => 0], 'true count' => ['count' => 8]];
+            foreach ($columns as $encoding => $column) {
+                foreach ($hints as $hint => $metadata_hint) {
+                    file_put_contents($file, json_encode($header + $metadata_hint)."\n".$column);
+                    $Reader->run('2022-07-08', 'clicks', [], $constraints, false, false, $file);
+
+                    $case = $encoding.' / '.$hint;
+                    $this->assertSame($expected, array_column($Reader->getResults(), 1), $case);
+                    $this->assertCount(8, $Reader->getResults(), $case);
+                    $this->assertSame(8, $Reader->getMetadata()['matched_row_count'], $case);
+                    $this->assertSame(8, $Reader->getMetadata()['result_row_count'], $case);
+                }
+            }
+        } finally {
+            unlink($file);
+        }
+    }
+
+    /**
+     * @dataProvider readerProvider
+     */
+    public function testCanonicalCountHintPreservesBooleanRunsAfterSingletons($Reader) {
+        $file = tempnam(sys_get_temp_dir(), 'columna-count-hint-');
+        try {
+            $header = [
+                'date' => '2022-07-08', 'metric' => 'clicks',
+                'status' => 'has data', 'lib_version' => 1, 'count' => 6,
+                'column_meta' => [
+                    'clicks' => [
+                        'definition' => ['axis_type' => 'metric', 'name' => 'clicks', 'data_type' => 'bool', 'precision' => null, 'empty_value' => false],
+                        'offset' => 0,
+                    ],
+                ],
+            ];
+            file_put_contents($file, json_encode($header)."\n0,1,0,1\0363,1\0360\n");
+            $constraints = [
+                [['name' => 'clicks', 'comparator' => Constraint::EQUALS, 'value' => false]],
+                [['name' => 'clicks', 'comparator' => Constraint::EQUALS, 'value' => true]],
+            ];
+
+            $Reader->run('2022-07-08', 'clicks', [], $constraints, false, false, $file);
+
+            $this->assertSame([false, true, false, true, true, true], array_column($Reader->getResults(), 1));
+            $this->assertCount(6, $Reader->getResults());
+            $this->assertSame(6, $Reader->getMetadata()['matched_row_count']);
+            $this->assertSame(6, $Reader->getMetadata()['result_row_count']);
+        } finally {
+            unlink($file);
+        }
+    }
+
+    /**
      * @return array
      */
     protected function getWorkloadArray(): array {

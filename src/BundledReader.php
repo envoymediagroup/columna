@@ -163,7 +163,8 @@ class BundledReader
             $metric_type = $column_meta[$metric]['definition']['data_type'] ?? null;
             // Subclasses retain row hooks; nonnumeric metrics retain legacy accumulation and diagnostics.
             if (static::class === self::class && in_array($metric_type, [BundledColumnDefinition::DATA_TYPE_INT, BundledColumnDefinition::DATA_TYPE_FLOAT, BundledColumnDefinition::DATA_TYPE_BOOL], true)) {
-                $blocks = $this->loadBlocks($File, $column_meta, $header, $required_columns);
+                $count_hint = $file_meta['count'] ?? null;
+                $blocks = $this->loadBlocks($File, $column_meta, $header, $required_columns, is_int($count_hint) && $count_hint > 0 ? $count_hint : null);
             }
             if ($blocks === null) {
                 $data_set = $this->readFileOnlyRequiredColumns($File, $column_meta, $header, $required_columns);
@@ -468,33 +469,117 @@ class BundledReader
     }
     private function readColumn(SplFileObject $File, array $column_meta, string $column, int $header_len) : array
     {
+        $column_values = $this->readEncodedColumn($File, $column_meta, $column, $header_len);
+        $column_values = BundledRleHelper::rleUncompress($column_values);
+        return BundledDataTypeHelper::applyDataTypeMultiple($column_values, $column_meta[$column]["definition"]);
+    }
+    private function readEncodedColumn(SplFileObject $File, array $column_meta, string $column, int $header_len) : array
+    {
         if (!isset($column_meta[$column])) {
             throw new Exception(__CLASS__ . '::readFileOnlyRequiredColumns' . " required column '{$column}' does not exist in file " . "'{$File->getPathname()}'.");
         }
         $File->fseek($column_meta[$column]['offset'] + $header_len);
-        $column_values = BundledCsvSafeHelper::fgetcsvSafe($File);
-        $column_values = BundledRleHelper::rleUncompress($column_values);
-        return BundledDataTypeHelper::applyDataTypeMultiple($column_values, $column_meta[$column]["definition"]);
+        return BundledCsvSafeHelper::fgetcsvSafe($File);
     }
-    private function loadBlocks(SplFileObject $File, array $column_meta, string $header, array $required_columns) : ?array
+    private function loadBlocks(SplFileObject $File, array $column_meta, string $header, array $required_columns, ?int $count_hint) : ?array
     {
         $blocks = [];
         $header_len = mb_strlen($header);
         $row_count = null;
         foreach ($required_columns as $column => $column_index) {
-            $column_values = $this->readColumn($File, $column_meta, $column, $header_len);
-            $column_count = count($column_values);
+            $column_values = $this->readEncodedColumn($File, $column_meta, $column, $header_len);
+            // Counts are untrusted decoder hints only; actual decoded lengths govern later columns.
+            $hint = $row_count ?? $count_hint;
+            if ($hint !== null && count($column_values) < $hint && in_array($column_meta[$column]['definition']['data_type'] ?? null, [BundledColumnDefinition::DATA_TYPE_INT, BundledColumnDefinition::DATA_TYPE_FLOAT, BundledColumnDefinition::DATA_TYPE_BOOL], true)) {
+                $column_count = $this->expandTypedColumnIntoBlocks($column_values, $column_meta[$column]['definition'], $blocks, $column_index);
+                unset($column_values);
+                if ($column_count === null) {
+                    // Reload legacy rows for noncanonical repetition comparisons and diagnostics.
+                    return null;
+                }
+            } else {
+                $column_values = BundledRleHelper::rleUncompress($column_values);
+                $column_values = BundledDataTypeHelper::applyDataTypeMultiple($column_values, $column_meta[$column]['definition']);
+                $column_count = count($column_values);
+                foreach (array_chunk($column_values, self::BLOCK_SIZE) as $block_index => $slice) {
+                    $blocks[$block_index][$column_index] = $slice;
+                }
+                unset($column_values, $slice);
+            }
             if ($row_count !== null && $row_count !== $column_count) {
                 // Reload legacy rows under the lock to preserve missing-cell access diagnostics.
                 return null;
             }
             $row_count = $column_count;
-            foreach (array_chunk($column_values, self::BLOCK_SIZE) as $block_index => $slice) {
-                $blocks[$block_index][$column_index] = $slice;
-            }
-            unset($column_values, $slice);
         }
         return $blocks;
+    }
+    private function expandTypedColumnIntoBlocks(array &$tokens, array $definition, array &$blocks, int $column_index) : ?int
+    {
+        $slice = [];
+        $slice_count = 0;
+        $block_index = 0;
+        $is_int = $definition['data_type'] === BundledColumnDefinition::DATA_TYPE_INT;
+        foreach ($tokens as $token) {
+            $marked = \str_contains($token, BundledRleHelper::RLE_SEPARATOR);
+            if ($marked) {
+                list($value, $repetitions) = explode(BundledRleHelper::RLE_SEPARATOR, $token);
+                $count = (int) $repetitions;
+                if ((string) $count !== $repetitions || $count < 0) {
+                    return null;
+                }
+                if ($count === 0) {
+                    continue;
+                }
+            } else {
+                $value = $token;
+            }
+            // Convert once per token; keep short integer runs inline and share other type rules.
+            $value = $is_int ? intval($value) : BundledDataTypeHelper::applyDataTypeSingle($value, $definition);
+            if (!$marked) {
+                $slice[] = $value;
+                $slice_count++;
+            } elseif ($count <= self::BLOCK_SIZE - $slice_count) {
+                for ($i = 0; $i < $count; $i++) {
+                    $slice[] = $value;
+                }
+                $slice_count += $count;
+            } else {
+                // Only crossing runs split; complete run-owned slices use a core fill.
+                if ($slice_count > 0) {
+                    $remaining = self::BLOCK_SIZE - $slice_count;
+                    for ($i = 0; $i < $remaining; $i++) {
+                        $slice[] = $value;
+                    }
+                    $blocks[$block_index][$column_index] = $slice;
+                    unset($slice);
+                    $slice = [];
+                    $slice_count = 0;
+                    $block_index++;
+                    $count -= $remaining;
+                }
+                while ($count >= self::BLOCK_SIZE) {
+                    $blocks[$block_index][$column_index] = array_fill(0, self::BLOCK_SIZE, $value);
+                    $block_index++;
+                    $count -= self::BLOCK_SIZE;
+                }
+                for ($i = 0; $i < $count; $i++) {
+                    $slice[] = $value;
+                }
+                $slice_count = $count;
+            }
+            if ($slice_count === self::BLOCK_SIZE) {
+                $blocks[$block_index][$column_index] = $slice;
+                unset($slice);
+                $slice = [];
+                $slice_count = 0;
+                $block_index++;
+            }
+        }
+        if ($slice_count > 0) {
+            $blocks[$block_index][$column_index] = $slice;
+        }
+        return $block_index * self::BLOCK_SIZE + $slice_count;
     }
 
     /**
